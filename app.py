@@ -4,25 +4,35 @@ All user data (chat history, bookmarks, notes, custom imported transcripts, opti
 is stored exclusively on the user's device in browser localStorage.
 """
 
+import base64
 from collections import Counter
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import time
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from mp3_to_jsons import deduplicate_segments
 from preprocess_json import load_dotenv, merge_chunks
 from process_incoming import (
     DEFAULT_GEMINI_EMBED_MODEL,
     DEFAULT_GEMINI_LLM_MODEL,
+    GEMINI_API_BASE,
+    _post_with_retry,
     build_user_message,
     create_gemini_embedding,
+    extract_gemini_text,
     format_timestamp,
     gemini_inference,
 )
@@ -33,6 +43,25 @@ STATIC_DIR = BASE_DIR / "static"
 EMBEDDINGS_PATH = BASE_DIR / "embeddings.joblib"
 
 ALLOWED_LLM_MODELS = {"gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium"}
+ALLOWED_WHISPER_MODELS = {"tiny", "base", "small"}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+MIME_BY_EXT = {
+    ".mp3": "audio/mp3",
+    ".wav": "audio/wav",
+    ".m4a": "audio/m4a",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/mp4",
+}
+MAX_GEMINI_UPLOAD_MB = 20
+MAX_WHISPER_UPLOAD_MB = 200
 
 STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does",
@@ -318,9 +347,144 @@ class AskRequest(BaseModel):
     custom_chunks: list[CustomChunkInput] | None = Field(default=None)
 
 
+def _has_ffmpeg() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+def _has_whisper() -> bool:
+    spec = importlib.util.find_spec("whisper")
+    # Guard against empty namespace packages
+    return spec is not None and spec.origin is not None
+
+
+def _parse_seconds(value: Any) -> float:
+    """Parse numeric seconds or 'MM:SS' / 'HH:MM:SS' string into float seconds."""
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    text = str(value or "0").strip()
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return 0.0
+        if len(nums) == 2:
+            return max(0.0, nums[0] * 60 + nums[1])
+        if len(nums) == 3:
+            return max(0.0, nums[0] * 3600 + nums[1] * 60 + nums[2])
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return 0.0
+
+
+def _convert_video_to_mp3(input_path: Path, output_mp3: Path) -> None:
+    """Extract audio stream from a video file into MP3 using ffmpeg."""
+    cmd = ["ffmpeg", "-y", "-i", str(input_path), "-vn", "-acodec", "libmp3lame", "-q:a", "4", str(output_mp3)]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        err_tail = exc.stderr.decode("utf-8", errors="ignore")[-240:]
+        raise RuntimeError(f"ffmpeg conversion failed: {err_tail}") from exc
+
+
+def _transcribe_with_whisper(
+    audio_path: Path,
+    number: str,
+    title: str,
+    model_name: str = "base",
+    language: str = "auto",
+    task: str = "translate",
+) -> tuple[list[dict[str, Any]], str]:
+    """Run local Whisper on an MP3/audio file and return deduplicated segments + full text."""
+    import whisper
+
+    model = whisper.load_model(model_name)
+    kwargs: dict[str, Any] = {
+        "task": task,
+        "word_timestamps": False,
+        "condition_on_previous_text": False,
+    }
+    if language and language.lower() != "auto":
+        kwargs["language"] = language
+    result = model.transcribe(audio=str(audio_path), **kwargs)
+    segments = deduplicate_segments(result.get("segments", []), number, title)
+    return segments, str(result.get("text", "")).strip()
+
+
+def _transcribe_with_gemini(
+    media_path: Path,
+    mime_type: str,
+    api_key: str,
+    number: str,
+    title: str,
+    language: str = "auto",
+    task: str = "translate",
+    model: str = DEFAULT_GEMINI_LLM_MODEL,
+) -> tuple[list[dict[str, Any]], str]:
+    """Transcribe/translate audio or video inline via free-tier Gemini into timestamped segments."""
+    b64_data = base64.b64encode(media_path.read_bytes()).decode("ascii")
+    lang_hint = (
+        f"The spoken language is '{language}'."
+        if language and language.lower() != "auto"
+        else "Auto-detect the spoken language."
+    )
+    action_hint = (
+        "Translate everything into clear, natural English."
+        if task == "translate"
+        else "Transcribe in the original spoken language."
+    )
+    prompt = (
+        f"Listen to this lecture recording and produce an accurate timestamped transcript. "
+        f"{lang_hint} {action_hint} "
+        "Return ONLY a JSON array where each item has exactly three keys: "
+        '{"start": <number in seconds>, "end": <number in seconds>, "text": "<spoken text>"}. '
+        "Break segments roughly every 5 to 15 seconds on natural sentence boundaries. "
+        "Ensure timestamps increase chronologically and end >= start."
+    )
+    endpoint = f"{GEMINI_API_BASE}/models/{model}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": prompt},
+                {"inlineData": {"mimeType": mime_type, "data": b64_data}},
+            ],
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+        },
+    }
+    data = _post_with_retry(endpoint, headers=headers, payload=payload, timeout=180)
+    raw_text = extract_gemini_text(data)
+    # Strip optional code fences if any
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, list):
+        raise RuntimeError("Gemini did not return a JSON array of transcript segments.")
+
+    raw_segments: list[dict[str, Any]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        start = _parse_seconds(item.get("start", 0))
+        end = max(start, _parse_seconds(item.get("end", start)))
+        raw_segments.append({"number": number, "title": title, "start": start, "end": end, "text": text})
+
+    segments = deduplicate_segments(raw_segments, number, title)
+    full_text = " ".join(seg["text"] for seg in segments)
+    return segments, full_text
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     has_server_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    has_ffmpeg = _has_ffmpeg()
+    has_whisper = _has_whisper()
     total_duration = sum(l["duration_seconds"] for l in LECTURES.values())
     retrieval_engine = (
         "gemini-semantic"
@@ -334,11 +498,183 @@ def health() -> dict[str, Any]:
         "total_duration_formatted": format_timestamp(total_duration),
         "has_server_gemini_key": has_server_key,
         "has_vector_index": VECTOR_INDEX is not None,
+        "has_ffmpeg": has_ffmpeg,
+        "has_whisper": has_whisper,
+        "max_gemini_upload_mb": MAX_GEMINI_UPLOAD_MB,
+        "max_whisper_upload_mb": MAX_WHISPER_UPLOAD_MB,
         "retrieval_engine": retrieval_engine,
         "default_llm_model": os.environ.get("GEMINI_LLM_MODEL", DEFAULT_GEMINI_LLM_MODEL),
         "allowed_llm_models": sorted(ALLOWED_LLM_MODELS),
         "storage_mode": "client-device-only",
     }
+
+
+@app.post("/api/upload-media")
+async def upload_media(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+    language: str = Form(default="auto"),
+    task: str = Form(default="translate"),
+    mode: str = Form(default="auto"),
+    whisper_model: str = Form(default="base"),
+    x_gemini_api_key: str | None = Header(default=None),
+) -> JSONResponse:
+    """Accept a video/audio file, convert to MP3 when ffmpeg is available, extract timestamped text,
+    delete temp files immediately, and return merged chunks for client-side localStorage saving."""
+    original_name = Path(file.filename or "lecture.mp4").name
+    ext = Path(original_name).suffix.lower()
+    if ext not in MEDIA_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. Upload MP4, WEBM, MOV, MKV, MP3, WAV, M4A, OGG, or FLAC.",
+        )
+
+    if task not in {"translate", "transcribe"}:
+        task = "translate"
+    if whisper_model not in ALLOWED_WHISPER_MODELS:
+        whisper_model = "base"
+
+    has_ffmpeg = _has_ffmpeg()
+    has_whisper = _has_whisper()
+    api_key = (x_gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+
+    # Resolve transcription engine
+    if mode == "whisper":
+        if not has_whisper:
+            raise HTTPException(
+                status_code=400,
+                detail="Local Whisper is not installed on this server. Switch to Gemini mode or run 'pip install -r requirements.txt' locally.",
+            )
+        engine = "whisper"
+    elif mode == "gemini":
+        if not api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Gemini API key required for cloud transcription. Add your free key in Settings.",
+            )
+        engine = "gemini"
+    else:
+        if has_whisper and (ext in AUDIO_EXTENSIONS or has_ffmpeg):
+            engine = "whisper"
+        elif api_key:
+            engine = "gemini"
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="To transcribe videos/audio, add a free Gemini API key in Settings (or install ffmpeg + openai-whisper locally).",
+            )
+
+    max_mb = MAX_WHISPER_UPLOAD_MB if engine == "whisper" else MAX_GEMINI_UPLOAD_MB
+    max_bytes = max_mb * 1024 * 1024
+    lecture_title = (title.strip() or Path(original_name).stem.replace("_", " ").strip() or "Uploaded Lecture")[:120]
+    lecture_number = f"c_{int(time.time())}"
+
+    converted_to_mp3 = False
+    with tempfile.TemporaryDirectory(prefix="lecturelens_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        upload_path = tmp_root / f"input{ext}"
+        total_bytes = 0
+
+        try:
+            with upload_path.open("wb") as out_f:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds the {max_mb} MB limit for {engine} mode.",
+                        )
+                    out_f.write(chunk)
+        finally:
+            await file.close()
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        media_for_stt = upload_path
+        mime_type = MIME_BY_EXT.get(ext, "application/octet-stream")
+
+        # Convert video -> MP3 whenever ffmpeg is available (saves bandwidth & matches core pipeline)
+        if ext in VIDEO_EXTENSIONS and has_ffmpeg:
+            mp3_path = tmp_root / "audio.mp3"
+            try:
+                _convert_video_to_mp3(upload_path, mp3_path)
+                media_for_stt = mp3_path
+                mime_type = "audio/mp3"
+                converted_to_mp3 = True
+            except RuntimeError as exc:
+                if engine == "whisper":
+                    raise HTTPException(status_code=500, detail=str(exc)) from exc
+                # For Gemini, fall back to sending the original video inline if ffmpeg fails
+
+        try:
+            if engine == "whisper":
+                raw_segments, full_text = _transcribe_with_whisper(
+                    audio_path=media_for_stt,
+                    number=lecture_number,
+                    title=lecture_title,
+                    model_name=whisper_model,
+                    language=language,
+                    task=task,
+                )
+            else:
+                llm_model = os.environ.get("GEMINI_LLM_MODEL", DEFAULT_GEMINI_LLM_MODEL)
+                if llm_model not in ALLOWED_LLM_MODELS:
+                    llm_model = DEFAULT_GEMINI_LLM_MODEL
+                raw_segments, full_text = _transcribe_with_gemini(
+                    media_path=media_for_stt,
+                    mime_type=mime_type,
+                    api_key=api_key,
+                    number=lecture_number,
+                    title=lecture_title,
+                    language=language,
+                    task=task,
+                    model=llm_model,
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Transcription failed ({engine}): {str(exc)[:260]}",
+            ) from exc
+
+    if not raw_segments:
+        raise HTTPException(
+            status_code=422,
+            detail="No speech could be extracted from that recording. Try another file or check the language setting.",
+        )
+
+    merged = merge_chunks(raw_segments, target_duration=40.0, overlap_duration=5.0)
+    duration_sec = max((c["end"] for c in merged), default=0.0)
+    formatted_chunks = [
+        {
+            "number": lecture_number,
+            "title": lecture_title,
+            "start": float(c["start"]),
+            "end": float(c["end"]),
+            "start_formatted": format_timestamp(c["start"]),
+            "end_formatted": format_timestamp(c["end"]),
+            "text": str(c["text"]),
+        }
+        for c in merged
+    ]
+
+    return JSONResponse({
+        "number": lecture_number,
+        "title": lecture_title,
+        "duration_seconds": round(duration_sec, 1),
+        "duration_formatted": format_timestamp(duration_sec),
+        "raw_segments": len(raw_segments),
+        "chunk_count": len(formatted_chunks),
+        "chunks": formatted_chunks,
+        "full_text": full_text,
+        "engine": "whisper-local" if engine == "whisper" else "gemini-multimodal",
+        "converted_to_mp3": converted_to_mp3,
+    })
 
 
 @app.get("/api/lectures")

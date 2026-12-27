@@ -67,6 +67,10 @@
         </div>
 
         <div class="sidebar-panel" id="panel-library" role="tabpanel" aria-labelledby="tab-library">
+          <button class="btn-primary btn-sm upload-library-btn" id="library-upload-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg>
+            <span>Upload video / audio</span>
+          </button>
           <div class="panel-action-row">
             <label class="btn-secondary btn-sm import-label" for="import-json-input">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -205,6 +209,10 @@
               <select id="lecture-filter-select" class="compact-select" aria-label="Lecture filter">
                 <option value="all">All lectures</option>
               </select>
+              <button class="toolbar-chip" id="composer-upload-btn" type="button" title="Upload a video or audio file to convert to MP3 and extract timestamps">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg>
+                <span>Upload video</span>
+              </button>
               <button class="toolbar-chip" id="open-byok-btn" type="button" title="Add your own free Gemini API key (stored locally)">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
                 <span id="byok-chip-label">API key</span>
@@ -316,6 +324,110 @@
       <div class="modal-footer">
         <button class="btn-ghost" id="paste-cancel-btn" type="button">Cancel</button>
         <button class="btn-primary" type="submit">Save to device</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Upload Video / Audio Modal -->
+  <dialog class="modal" id="upload-modal" aria-labelledby="upload-title">
+    <form class="modal-card" id="upload-form">
+      <div class="modal-header">
+        <h2 id="upload-title">Upload Video or Audio</h2>
+        <button class="icon-btn" id="upload-close-btn" type="button" aria-label="Close upload modal">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="upload-capability-banner" id="upload-capability-banner">
+        Checking transcription engines…
+      </div>
+
+      <input
+        type="file"
+        id="media-file-input"
+        accept=".mp4,.webm,.mov,.mkv,.avi,.m4v,.mp3,.wav,.m4a,.ogg,.flac,video/*,audio/*"
+        hidden
+      />
+      <div class="dropzone" id="media-dropzone" role="button" tabindex="0" aria-label="Drop video or audio file or click to browse">
+        <span class="dropzone-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg>
+        </span>
+        <span class="dropzone-title">Drop a lecture video or audio file here</span>
+        <span class="dropzone-sub">MP4 • WEBM • MOV • MKV • MP3 • WAV • M4A • OGG</span>
+      </div>
+
+      <div class="selected-file-pill" id="selected-file-pill" hidden>
+        <div class="selected-file-info">
+          <span class="selected-file-name" id="selected-file-name"></span>
+          <span class="selected-file-size" id="selected-file-size"></span>
+        </div>
+        <button type="button" class="btn-ghost btn-sm" id="remove-media-btn">Remove</button>
+      </div>
+
+      <div class="modal-section">
+        <label class="field-label" for="upload-lecture-title">Lecture title</label>
+        <input type="text" id="upload-lecture-title" class="text-input" placeholder="Auto-filled from filename" maxlength="120" />
+      </div>
+
+      <div class="modal-grid">
+        <div class="modal-section">
+          <label class="field-label" for="upload-language">Audio language</label>
+          <select id="upload-language" class="text-input">
+            <option value="auto">Auto-detect</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi / Hinglish</option>
+          </select>
+        </div>
+
+        <div class="modal-section">
+          <label class="field-label" for="upload-task">Transcript task</label>
+          <select id="upload-task" class="text-input">
+            <option value="translate">Translate to English</option>
+            <option value="transcribe">Transcribe original</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="modal-grid">
+        <div class="modal-section">
+          <label class="field-label" for="upload-mode">Transcription engine</label>
+          <select id="upload-mode" class="text-input">
+            <option value="auto">Auto (recommended)</option>
+            <option value="whisper">Local Whisper (free, offline)</option>
+            <option value="gemini">Gemini API (free tier, ≤20 MB)</option>
+          </select>
+        </div>
+
+        <div class="modal-section" id="whisper-model-wrap">
+          <label class="field-label" for="upload-whisper-model">Whisper size</label>
+          <select id="upload-whisper-model" class="text-input">
+            <option value="base">base (Fast)</option>
+            <option value="small">small (More accurate)</option>
+            <option value="tiny">tiny (Fastest)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="pipeline-progress" id="upload-progress" hidden>
+        <div class="pipeline-step" id="pipe-step-upload">
+          <span class="step-dot"></span>
+          <span>1. Sending recording to temporary workspace</span>
+        </div>
+        <div class="pipeline-step" id="pipe-step-mp3">
+          <span class="step-dot"></span>
+          <span>2. Converting video → MP3 &amp; extracting audio</span>
+        </div>
+        <div class="pipeline-step" id="pipe-step-stt">
+          <span class="step-dot"></span>
+          <span>3. Extracting timestamped text &amp; saving to device</span>
+        </div>
+      </div>
+
+      <div class="upload-error-box" id="upload-error-box" hidden></div>
+
+      <div class="modal-footer">
+        <button class="btn-ghost" id="upload-cancel-btn" type="button">Cancel</button>
+        <button class="btn-primary" id="upload-submit-btn" type="submit" disabled>Convert &amp; transcribe</button>
       </div>
     </form>
   </dialog>

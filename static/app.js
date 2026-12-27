@@ -92,6 +92,31 @@
     pasteCancelBtn: $("paste-cancel-btn"),
     pasteLectureTitle: $("paste-lecture-title"),
     pasteLectureText: $("paste-lecture-text"),
+    libraryUploadBtn: $("library-upload-btn"),
+    composerUploadBtn: $("composer-upload-btn"),
+    uploadModal: $("upload-modal"),
+    uploadForm: $("upload-form"),
+    uploadCloseBtn: $("upload-close-btn"),
+    uploadCancelBtn: $("upload-cancel-btn"),
+    uploadSubmitBtn: $("upload-submit-btn"),
+    uploadCapabilityBanner: $("upload-capability-banner"),
+    mediaFileInput: $("media-file-input"),
+    mediaDropzone: $("media-dropzone"),
+    selectedFilePill: $("selected-file-pill"),
+    selectedFileName: $("selected-file-name"),
+    selectedFileSize: $("selected-file-size"),
+    removeMediaBtn: $("remove-media-btn"),
+    uploadLectureTitle: $("upload-lecture-title"),
+    uploadLanguage: $("upload-language"),
+    uploadTask: $("upload-task"),
+    uploadMode: $("upload-mode"),
+    whisperModelWrap: $("whisper-model-wrap"),
+    uploadWhisperModel: $("upload-whisper-model"),
+    uploadProgress: $("upload-progress"),
+    pipeStepUpload: $("pipe-step-upload"),
+    pipeStepMp3: $("pipe-step-mp3"),
+    pipeStepStt: $("pipe-step-stt"),
+    uploadErrorBox: $("upload-error-box"),
     exportBookmarksBtn: $("export-bookmarks-btn"),
     clearBookmarksBtn: $("clear-bookmarks-btn"),
     toastRegion: $("toast-region"),
@@ -632,7 +657,11 @@
     }
 
     els.inspectorTitle.textContent = title;
-    els.inspectorBody.innerHTML = chunks
+    const downloadBarHtml =
+      source === "custom"
+        ? `<div class="modal-actions-inline"><button type="button" class="btn-secondary btn-sm" id="inspector-download-json-btn">Download transcript (.json)</button></div>`
+        : "";
+    els.inspectorBody.innerHTML = downloadBarHtml + chunks
       .map((c) => {
         const startFmt = c.start_formatted || formatTimestamp(c.start);
         const endFmt = c.end_formatted || formatTimestamp(c.end);
@@ -647,6 +676,19 @@
         </div>`;
       })
       .join("");
+
+    const dlJsonBtn = $("inspector-download-json-btn");
+    if (dlJsonBtn) {
+      dlJsonBtn.addEventListener("click", () => {
+        const safeName = title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "lecture";
+        downloadFile(
+          `${safeName}.json`,
+          JSON.stringify({ chunks, text: chunks.map((c) => c.text).join(" ") }, null, 2),
+          "application/json"
+        );
+        showToast("Transcript JSON downloaded");
+      });
+    }
 
     const highlighted = els.inspectorBody.querySelector(".is-highlighted");
     if (highlighted) highlighted.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1280,6 +1322,192 @@
       writeStorage(STORAGE_KEYS.bookmarks, state.bookmarks);
       renderBookmarks();
       renderActiveChat();
+    });
+
+    // Video / Audio Upload Modal (video -> MP3 -> timestamped transcript -> device localStorage)
+    let selectedMediaFile = null;
+    let isUploadingMedia = false;
+
+    const formatFileSize = (bytes) => {
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    };
+
+    const setPipeStep = (stepIdx) => {
+      const steps = [els.pipeStepUpload, els.pipeStepMp3, els.pipeStepStt];
+      steps.forEach((el, idx) => {
+        el.classList.toggle("is-done", idx < stepIdx);
+        el.classList.toggle("is-active", idx === stepIdx);
+      });
+    };
+
+    const updateUploadCapabilityBanner = () => {
+      const hasWhisper = Boolean(state.health?.has_whisper);
+      const hasFfmpeg = Boolean(state.health?.has_ffmpeg);
+      const hasGemini = Boolean(state.settings.apiKey.trim() || state.health?.has_server_gemini_key);
+      const selectedMode = els.uploadMode.value;
+
+      els.whisperModelWrap.hidden = selectedMode === "gemini" || (!hasWhisper && selectedMode === "auto");
+
+      if (hasWhisper && hasFfmpeg) {
+        els.uploadCapabilityBanner.classList.remove("is-warn");
+        els.uploadCapabilityBanner.textContent =
+          "Local ffmpeg + Whisper detected — videos convert to MP3 and transcribe offline (≤200 MB). Temp files are deleted immediately.";
+      } else if (hasGemini) {
+        els.uploadCapabilityBanner.classList.remove("is-warn");
+        els.uploadCapabilityBanner.textContent =
+          "Free-tier Gemini multimodal transcription ready (≤20 MB). Temp files are deleted immediately; transcript saves on your device.";
+      } else {
+        els.uploadCapabilityBanner.classList.add("is-warn");
+        els.uploadCapabilityBanner.textContent =
+          "To transcribe videos/audio, add a free Gemini API key in Settings (for cloud mode ≤20 MB), or run locally with ffmpeg + openai-whisper installed.";
+      }
+    };
+
+    const setSelectedMediaFile = (file) => {
+      selectedMediaFile = file || null;
+      els.uploadErrorBox.hidden = true;
+      if (!file) {
+        els.selectedFilePill.hidden = true;
+        els.mediaDropzone.hidden = false;
+        els.uploadSubmitBtn.disabled = true;
+        return;
+      }
+      els.selectedFileName.textContent = file.name;
+      els.selectedFileSize.textContent = formatFileSize(file.size);
+      els.selectedFilePill.hidden = false;
+      els.mediaDropzone.hidden = true;
+      if (!els.uploadLectureTitle.value.trim()) {
+        els.uploadLectureTitle.value = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+      }
+      els.uploadSubmitBtn.disabled = isUploadingMedia;
+    };
+
+    const openUploadModal = () => {
+      els.uploadErrorBox.hidden = true;
+      els.uploadProgress.hidden = true;
+      setSelectedMediaFile(null);
+      els.uploadLectureTitle.value = "";
+      updateUploadCapabilityBanner();
+      els.uploadModal.showModal();
+      closeMobileSidebar();
+    };
+
+    els.libraryUploadBtn.addEventListener("click", openUploadModal);
+    els.composerUploadBtn.addEventListener("click", openUploadModal);
+    els.uploadCloseBtn.addEventListener("click", () => !isUploadingMedia && els.uploadModal.close());
+    els.uploadCancelBtn.addEventListener("click", () => !isUploadingMedia && els.uploadModal.close());
+    els.uploadMode.addEventListener("change", updateUploadCapabilityBanner);
+    els.mediaDropzone.addEventListener("click", () => els.mediaFileInput.click());
+    els.mediaDropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        els.mediaFileInput.click();
+      }
+    });
+    els.mediaFileInput.addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) setSelectedMediaFile(f);
+      e.target.value = "";
+    });
+    els.removeMediaBtn.addEventListener("click", () => setSelectedMediaFile(null));
+
+    ["dragenter", "dragover"].forEach((evt) => {
+      els.mediaDropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        els.mediaDropzone.classList.add("is-dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((evt) => {
+      els.mediaDropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        els.mediaDropzone.classList.remove("is-dragover");
+      });
+    });
+    els.mediaDropzone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (f) setSelectedMediaFile(f);
+    });
+
+    els.uploadForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!selectedMediaFile || isUploadingMedia) return;
+
+      isUploadingMedia = true;
+      els.uploadErrorBox.hidden = true;
+      els.uploadProgress.hidden = false;
+      els.uploadSubmitBtn.disabled = true;
+      els.uploadCancelBtn.disabled = true;
+      els.uploadCloseBtn.disabled = true;
+      setPipeStep(0);
+
+      const formData = new FormData();
+      formData.append("file", selectedMediaFile);
+      formData.append("title", els.uploadLectureTitle.value.trim());
+      formData.append("language", els.uploadLanguage.value);
+      formData.append("task", els.uploadTask.value);
+      formData.append("mode", els.uploadMode.value);
+      formData.append("whisper_model", els.uploadWhisperModel.value);
+
+      const headers = {};
+      if (state.settings.apiKey.trim()) {
+        headers["X-Gemini-Api-Key"] = state.settings.apiKey.trim();
+      }
+
+      const stepTimer1 = setTimeout(() => setPipeStep(1), 650);
+      const stepTimer2 = setTimeout(() => setPipeStep(2), 2000);
+
+      try {
+        const res = await fetch("/api/upload-media", {
+          method: "POST",
+          headers,
+          body: formData,
+        });
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          throw new Error(`HTTP ${res.status} — ${rawText.slice(0, 140) || "Unexpected server response"}`);
+        }
+        if (!res.ok) {
+          throw new Error(data.detail || `Upload failed (HTTP ${res.status})`);
+        }
+
+        clearTimeout(stepTimer1);
+        clearTimeout(stepTimer2);
+        setPipeStep(3);
+
+        state.customLectures.unshift({
+          number: data.number,
+          title: data.title,
+          chunks: data.chunks,
+          duration_formatted: data.duration_formatted,
+          engine: data.engine,
+          converted_to_mp3: data.converted_to_mp3,
+        });
+        writeStorage(STORAGE_KEYS.customLectures, state.customLectures);
+        renderLibrary();
+        renderFilterControls();
+        setVideoFilter(String(data.number));
+        els.uploadModal.close();
+        switchSidebarTab("library");
+        showToast(
+          `Ready! "${data.title}" (${data.chunk_count} chunks via ${data.engine}) saved to your device.`
+        );
+        openLectureTranscript(String(data.number), "custom");
+      } catch (err) {
+        clearTimeout(stepTimer1);
+        clearTimeout(stepTimer2);
+        els.uploadProgress.hidden = true;
+        els.uploadErrorBox.textContent = err.message || "Could not process media file.";
+        els.uploadErrorBox.hidden = false;
+      } finally {
+        isUploadingMedia = false;
+        els.uploadSubmitBtn.disabled = !selectedMediaFile;
+        els.uploadCancelBtn.disabled = false;
+        els.uploadCloseBtn.disabled = false;
+      }
     });
 
     // Escape closes inspector / sidebar
