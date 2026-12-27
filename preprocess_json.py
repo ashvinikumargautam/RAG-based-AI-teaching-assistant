@@ -1,4 +1,7 @@
-"""Build merged, overlapping transcript chunks and store Ollama embeddings in `embeddings.joblib`."""
+"""Build merged, overlapping transcript chunks and store embeddings in `embeddings.joblib`.
+
+Supports both the free-tier Gemini API (`gemini-embedding-001`) and local Ollama (`bge-m3`).
+"""
 
 import argparse
 import json
@@ -6,6 +9,36 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
+
+DEFAULT_GEMINI_EMBED_MODEL = "gemini-embedding-001"
+DEFAULT_OLLAMA_EMBED_MODEL = "bge-m3"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+
+def load_dotenv(env_path: Path = Path(".env")) -> None:
+    """Load simple KEY=VALUE pairs from a local `.env` file without overriding existing env vars."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def resolve_provider(explicit: str | None) -> str:
+    """Pick 'gemini' when configured with GEMINI_API_KEY, otherwise fall back to 'ollama'."""
+    if explicit:
+        return explicit
+    env_provider = os.environ.get("RAG_PROVIDER", "").strip().lower()
+    if env_provider in {"gemini", "ollama"}:
+        return env_provider
+    return "gemini" if os.environ.get("GEMINI_API_KEY") else "ollama"
 
 
 def deduplicate_chunks(chunks: list[dict]) -> list[dict]:
@@ -84,14 +117,97 @@ def merge_chunks(
     return merged
 
 
-def create_embeddings(
-    text_list: list[str],
-    ollama_url: str,
-    model: str,
+def _post_with_retry(url: str, headers: dict, payload: dict, timeout: int, max_retries: int = 4):
+    """POST JSON with exponential backoff for transient HTTP 429 / 5xx errors."""
+    import requests
+
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt == max_retries - 1:
+                raise RuntimeError(f"Request to {url} failed: {exc}") from exc
+            time.sleep(2 ** attempt)
+            continue
+
+        if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
+            retry_after = response.headers.get("Retry-After")
+            wait_seconds = float(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt)
+            time.sleep(min(wait_seconds, 30.0))
+            continue
+
+        if not response.ok:
+            # Avoid printing headers or secrets in error messages
+            try:
+                detail = response.json().get("error", {}).get("message", response.text[:300])
+            except Exception:
+                detail = response.text[:300]
+            raise RuntimeError(f"API error HTTP {response.status_code} from {url}: {detail}")
+
+        return response.json()
+
+    raise RuntimeError(f"Request to {url} failed after {max_retries} attempts: {last_exc}")
+
+
+def create_gemini_embeddings(
+    chunks: list[dict],
+    api_key: str,
+    model: str = DEFAULT_GEMINI_EMBED_MODEL,
     batch_size: int = 32,
     timeout: int = 120,
 ) -> list[list[float]]:
-    """Create embeddings via Ollama `/api/embed` in batches."""
+    """Create RETRIEVAL_DOCUMENT embeddings via Gemini `batchEmbedContents`."""
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set. Add it to your environment or a local '.env' file "
+            "(or pass --provider ollama to use local Ollama instead)."
+        )
+
+    endpoint = f"{GEMINI_API_BASE}/models/{model}:batchEmbedContents"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    # Gemini batchEmbedContents supports up to 100 items per call
+    effective_batch = min(batch_size, 100)
+    all_embeddings: list[list[float]] = []
+
+    for start_idx in range(0, len(chunks), effective_batch):
+        batch = chunks[start_idx : start_idx + effective_batch]
+        req_items = []
+        for c in batch:
+            item = {
+                "model": f"models/{model}",
+                "content": {"parts": [{"text": c["text"]}]},
+                "taskType": "RETRIEVAL_DOCUMENT",
+            }
+            if c.get("title"):
+                item["title"] = str(c["title"])
+            req_items.append(item)
+
+        data = _post_with_retry(endpoint, headers=headers, payload={"requests": req_items}, timeout=timeout)
+        raw_embeddings = data.get("embeddings")
+        if not isinstance(raw_embeddings, list) or len(raw_embeddings) != len(batch):
+            raise RuntimeError(
+                f"Unexpected Gemini response: expected {len(batch)} embeddings, "
+                f"got {len(raw_embeddings) if isinstance(raw_embeddings, list) else type(raw_embeddings).__name__}."
+            )
+        for item in raw_embeddings:
+            values = item.get("values")
+            if not isinstance(values, list):
+                raise RuntimeError("Unexpected Gemini embedding item (missing 'values').")
+            all_embeddings.append(values)
+
+    return all_embeddings
+
+
+def create_ollama_embeddings(
+    text_list: list[str],
+    ollama_url: str,
+    model: str = DEFAULT_OLLAMA_EMBED_MODEL,
+    batch_size: int = 32,
+    timeout: int = 120,
+) -> list[list[float]]:
+    """Create embeddings via local Ollama `/api/embed` in batches."""
     import requests
 
     endpoint = f"{ollama_url.rstrip('/')}/api/embed"
@@ -128,8 +244,9 @@ def create_embeddings(
 def build_embeddings_file(
     jsons_dir: Path,
     output_path: Path,
+    provider: str,
+    embed_model: str,
     ollama_url: str,
-    model: str,
     target_duration: float,
     overlap_duration: float,
     batch_size: int,
@@ -153,6 +270,7 @@ def build_embeddings_file(
 
     records: list[dict] = []
     chunk_id = 0
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     for json_path in json_files:
         with json_path.open("r", encoding="utf-8") as f:
@@ -169,16 +287,24 @@ def build_embeddings_file(
             continue
 
         print(
-            f"Creating embeddings for {json_path.name} "
+            f"Creating {provider} embeddings ({embed_model}) for {json_path.name} "
             f"({len(raw_chunks)} raw segments -> {len(chunks)} merged chunks)..."
         )
         try:
-            embeddings = create_embeddings(
-                [c["text"] for c in chunks],
-                ollama_url=ollama_url,
-                model=model,
-                batch_size=batch_size,
-            )
+            if provider == "gemini":
+                embeddings = create_gemini_embeddings(
+                    chunks,
+                    api_key=api_key,
+                    model=embed_model,
+                    batch_size=batch_size,
+                )
+            else:
+                embeddings = create_ollama_embeddings(
+                    [c["text"] for c in chunks],
+                    ollama_url=ollama_url,
+                    model=embed_model,
+                    batch_size=batch_size,
+                )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -194,6 +320,9 @@ def build_embeddings_file(
         return 1
 
     df = pd.DataFrame.from_records(records)
+    df.attrs["provider"] = provider
+    df.attrs["embed_model"] = embed_model
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False, suffix=".joblib.tmp") as tmp:
         tmp_path = Path(tmp.name)
@@ -204,21 +333,29 @@ def build_embeddings_file(
         tmp_path.unlink(missing_ok=True)
         raise
 
-    print(f"Saved {len(df)} embedded chunks -> {output_path}")
+    print(f"Saved {len(df)} embedded chunks ({provider}:{embed_model}) -> {output_path}")
     return 0
 
 
 def main() -> int:
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Preprocess JSON transcripts into embeddings.joblib.")
     parser.add_argument("--jsons-dir", type=Path, default=Path("jsons"))
     parser.add_argument("--output", type=Path, default=Path("embeddings.joblib"))
     parser.add_argument(
-        "--ollama-url",
-        default=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
+        "--provider",
+        choices=["gemini", "ollama"],
+        default=None,
+        help="Embedding provider (auto-picks 'gemini' if GEMINI_API_KEY is set, else 'ollama').",
     )
     parser.add_argument(
         "--embed-model",
-        default=os.environ.get("EMBED_MODEL", "bge-m3"),
+        default=None,
+        help=f"Embedding model name (defaults: {DEFAULT_GEMINI_EMBED_MODEL} for gemini, {DEFAULT_OLLAMA_EMBED_MODEL} for ollama).",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
     )
     parser.add_argument(
         "--chunk-seconds",
@@ -236,7 +373,7 @@ def main() -> int:
         "--batch-size",
         type=int,
         default=32,
-        help="Number of chunks to send per Ollama embed request. Default: 32",
+        help="Number of chunks to send per embedding request. Default: 32",
     )
     args = parser.parse_args()
     if args.batch_size < 1:
@@ -246,11 +383,20 @@ def main() -> int:
         print("Error: --overlap-seconds must be >= 0.", file=sys.stderr)
         return 1
 
+    provider = resolve_provider(args.provider)
+    if args.embed_model:
+        embed_model = args.embed_model
+    elif provider == "gemini":
+        embed_model = os.environ.get("GEMINI_EMBED_MODEL", DEFAULT_GEMINI_EMBED_MODEL)
+    else:
+        embed_model = os.environ.get("EMBED_MODEL", DEFAULT_OLLAMA_EMBED_MODEL)
+
     return build_embeddings_file(
         jsons_dir=args.jsons_dir,
         output_path=args.output,
+        provider=provider,
+        embed_model=embed_model,
         ollama_url=args.ollama_url,
-        model=args.embed_model,
         target_duration=args.chunk_seconds,
         overlap_duration=args.overlap_seconds,
         batch_size=args.batch_size,
