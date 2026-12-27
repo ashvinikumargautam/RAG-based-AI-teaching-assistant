@@ -5,8 +5,10 @@ Supports both the free-tier Gemini API (`gemini-embedding-001`) and local Ollama
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -67,7 +69,7 @@ def deduplicate_chunks(chunks: list[dict]) -> list[dict]:
 
 def merge_chunks(
     chunks: list[dict],
-    target_duration: float = 35.0,
+    target_duration: float = 40.0,
     overlap_duration: float = 5.0,
 ) -> list[dict]:
     """Merge short subtitle segments into overlapping windows for better RAG retrieval."""
@@ -117,8 +119,33 @@ def merge_chunks(
     return merged
 
 
+def _extract_retry_delay(response, default_wait: float) -> float:
+    """Read retry delay from HTTP headers or Gemini's JSON error body."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(1.0, min(float(retry_after) + 1.0, 120.0))
+        except ValueError:
+            pass
+
+    try:
+        err = response.json().get("error", {})
+        for detail in err.get("details", []):
+            delay = detail.get("retryDelay")
+            if isinstance(delay, str) and delay.endswith("s"):
+                return max(1.0, min(float(delay[:-1]) + 2.0, 120.0))
+        message = str(err.get("message", ""))
+        match = re.search(r"retry in\s+([\d.]+)\s*s", message, flags=re.IGNORECASE)
+        if match:
+            return max(1.0, min(float(match.group(1)) + 2.0, 120.0))
+    except Exception:
+        pass
+
+    return min(default_wait, 120.0)
+
+
 def _post_with_retry(url: str, headers: dict, payload: dict, timeout: int, max_retries: int = 4):
-    """POST JSON with exponential backoff for transient HTTP 429 / 5xx errors."""
+    """POST JSON with smart retry/backoff for Gemini HTTP 429 and transient 5xx errors."""
     import requests
 
     last_exc: Exception | None = None
@@ -133,9 +160,12 @@ def _post_with_retry(url: str, headers: dict, payload: dict, timeout: int, max_r
             continue
 
         if response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
-            retry_after = response.headers.get("Retry-After")
-            wait_seconds = float(retry_after) if retry_after and retry_after.isdigit() else (2 ** attempt)
-            time.sleep(min(wait_seconds, 30.0))
+            wait_seconds = _extract_retry_delay(response, default_wait=float(2 ** attempt))
+            print(
+                f"Rate limit or transient error (HTTP {response.status_code}). "
+                f"Waiting {math.ceil(wait_seconds)}s before retry {attempt + 1}/{max_retries - 1}..."
+            )
+            time.sleep(wait_seconds)
             continue
 
         if not response.ok:
@@ -360,8 +390,8 @@ def main() -> int:
     parser.add_argument(
         "--chunk-seconds",
         type=float,
-        default=35.0,
-        help="Target duration in seconds per merged chunk (0 disables merging). Default: 35",
+        default=40.0,
+        help="Target duration in seconds per merged chunk (0 disables merging). Default: 40",
     )
     parser.add_argument(
         "--overlap-seconds",
