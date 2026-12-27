@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE / OS
+.vscode/
+.DS_Store
+tempCodeRunnerFile.py
+
+# Environment / secrets
+.env
+
+# Local raw videos & runtime outputs
+videos/
+prompt.txt
+response.txt
+*.joblib.tmp
