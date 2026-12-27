@@ -1,10 +1,54 @@
-# RAG-based AI Teaching Assistant
+# LectureLens — RAG-based AI Teaching Assistant
 
-Ask questions about your course videos and get grounded answers with exact video numbers, titles, and `HH:MM:SS` timestamps.
+Ask questions about your course video lectures and get grounded answers with exact video numbers, titles, and `HH:MM:SS` timestamps.
 
-Supports **free-tier Gemini API** (recommended for much better accuracy and speed) as well as **local Ollama**.
+Includes both a **resume-ready Web App (zero server database)** and the **CLI ingestion pipeline** supporting **free-tier Gemini API** and **local Ollama**.
 
-## Prerequisites
+---
+
+## Web App (Zero Database — Device-Only Storage)
+
+All user data stays strictly on the visitor's device inside browser `localStorage`:
+- Multiple saved chat threads (exportable as Markdown)
+- Bookmarked timestamps & personal study notes (exportable as Markdown)
+- Custom uploaded `.json` transcripts or pasted lecture notes
+- Optional Bring-Your-Own **Gemini API key** (`X-Gemini-Api-Key` header, never saved on any server)
+
+The stateless FastAPI backend serves the editorial Light/Dark UI with:
+- **Semantic Gemini search** when a Gemini `embeddings.joblib` index and key are available
+- **Fast pure-Python BM25 retrieval** fallback (works even on tiny 512 MB free-tier servers with zero ML dependencies)
+- **Clickable inline timestamp citations** opening a slide-over Source & Full Transcript Inspector
+- **Local excerpt preview mode** when no API key is configured
+
+### Run the Web App Locally
+```bash
+pip install -r requirements-web.txt
+python app.py
+```
+Open `http://localhost:8000` (API docs at `http://localhost:8000/docs`).
+*(Add `GEMINI_API_KEY` to a local `.env` file or paste your key in the UI **Settings** modal for AI-synthesized answers.)*
+
+### Deploy Free for a Live Resume Link
+
+#### Option 1: Render (Recommended — Easiest Free Tier)
+1. Push this repo to GitHub.
+2. Go to [render.com](https://render.com) → **New** → **Blueprint** (or **Web Service**) and connect this repo.
+3. Render automatically reads [render.yaml](render.yaml):
+   - Build: `pip install -r requirements-web.txt`
+   - Start: `uvicorn app:app --host 0.0.0.0 --port $PORT`
+   - Plan: **Free**
+4. *(Optional)* Add `GEMINI_API_KEY` in Render **Environment** variables (or let visitors bring their own free key in the app's **Settings** modal).
+5. You'll get a public `https://<your-app>.onrender.com` link to put on your resume!
+
+#### Option 2: Railway
+Connect the repo on [railway.app](https://railway.app). It detects [Procfile](Procfile) automatically; set the install/build command to `pip install -r requirements-web.txt` and optionally add `GEMINI_API_KEY`.
+
+#### Option 3: Vercel
+Import the repo on [vercel.com](https://vercel.com). [vercel.json](vercel.json) and [api/index.py](api/index.py) handle routing. Set the install command to `pip install -r requirements-web.txt` (so `torch`/`whisper` aren't installed in serverless).
+
+---
+
+## CLI Pipeline Prerequisites
 
 - **Python 3.10+**
 - **ffmpeg** (installed and available on `PATH`, required by `video_to_mp3.py` and Whisper)
@@ -12,15 +56,13 @@ Supports **free-tier Gemini API** (recommended for much better accuracy and spee
   - A free **Gemini API key** from [Google AI Studio](https://aistudio.google.com/api-keys) *(recommended)*, **or**
   - **Ollama** running locally on `http://localhost:11434` (`ollama pull bge-m3 && ollama pull deepseek-r1:1.5b`)
 
-Install Python dependencies:
+Install full CLI dependencies (includes Whisper & PyTorch):
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Configure Free-Tier Gemini API (Recommended)
-
-Copy `.env.example` to `.env` and set your API key:
+## Configure Free-Tier Gemini API
 
 ```bash
 cp .env.example .env
@@ -33,65 +75,43 @@ GEMINI_EMBED_MODEL=gemini-embedding-001
 GEMINI_LLM_MODEL=gemini-3.5-flash-lite
 ```
 
-> **Security:** `.env` is already listed in `.gitignore`. Never hardcode or commit your API key in code or share it publicly.
+> **Security:** `.env` is already listed in `.gitignore`. Never hardcode or commit your API key.
 
 ### Default Free-Tier Gemini Models
 | Stage | Model | Notes |
 | --- | --- | --- |
-| Embeddings | `gemini-embedding-001` | Uses `RETRIEVAL_DOCUMENT` (with video title) when indexing and `RETRIEVAL_QUERY` when searching |
-| Answer generation | `gemini-3.5-flash-lite` | Fast free-tier model (also supports `gemini-3.8-flash` via `--llm-model gemini-3.8-flash` for harder questions) |
+| Embeddings | `gemini-embedding-001` | `RETRIEVAL_DOCUMENT` (with title) for indexing, `RETRIEVAL_QUERY` for search |
+| Answer generation | `gemini-3.5-flash-lite` | Fast free-tier model (also supports `gemini-3.8-flash` via `--llm-model gemini-3.8-flash`) |
 
-Both scripts automatically use Gemini when `GEMINI_API_KEY` is set (in your environment or `.env`) and fall back to local Ollama otherwise. API keys are sent via the `x-goog-api-key` header with automatic retry/backoff on HTTP 429 rate limits.
-
-## Pipeline Usage
+## CLI Pipeline Usage
 
 ### Step 1 — Collect your videos
-Place your video files (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`) inside a `videos/` folder.
+Place video files (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`) in `videos/`.
 
 ### Step 2 — Convert videos to MP3
 ```bash
 python video_to_mp3.py
 ```
-Outputs MP3 files to `audios/`. Supports the Sigma Web Development naming format (`Title ｜ ... #6 [id].webm`) as well as standard filenames. Existing MP3s are skipped unless `--force` is passed.
 
 ### Step 3 — Transcribe/translate MP3s to JSON
 ```bash
 python mp3_to_jsons.py
 ```
-Runs Whisper **locally** (no API quota needed) and saves timestamped transcripts to `jsons/`. Uses `--model small` with `condition_on_previous_text=False` and consecutive-line deduplication to avoid repetition loops.
-
-Useful flags:
-```bash
-python mp3_to_jsons.py --model base --language auto --task transcribe
-```
+Runs Whisper locally (`--model small` with `condition_on_previous_text=False` and consecutive-line deduplication).
 
 ### Step 4 — Merge chunks and build embeddings
 ```bash
 python preprocess_json.py
 ```
-Merges short subtitle segments into overlapping ~35-second context windows (with 5s overlap), deduplicates repeated lines, generates embeddings in batches, and saves `embeddings.joblib` atomically.
+Merges short subtitle segments into overlapping ~40-second context windows (with 5s overlap) so the included 3 lectures fit inside Gemini Free Tier's 100-items/minute quota in one pass, with smart `retryDelay` backoff for larger libraries.
 
-> **Important:** Whenever you switch embedding providers (e.g. from Ollama `bge-m3` to Gemini `gemini-embedding-001`), re-run `python preprocess_json.py` so `embeddings.joblib` matches the query embedding model and dimensions.
-
-Useful flags:
-```bash
-python preprocess_json.py --provider gemini --chunk-seconds 35 --overlap-seconds 5 --batch-size 32
-python preprocess_json.py --provider ollama
-```
-
-### Step 5 — Ask questions
-```bash
-python process_incoming.py
-```
-Or pass a question directly with debug retrieval output:
+### Step 5 — Ask questions in the terminal
 ```bash
 python process_incoming.py --query "What is SEO and Core Web Vitals?" --debug
 ```
 
 Useful flags:
 - `--provider gemini|ollama` (auto-detects `gemini` when `GEMINI_API_KEY` is set)
-- `--embed-provider gemini|ollama` and `--llm-provider gemini|ollama` (mix providers if desired)
-- `--embed-model <model>` / `--llm-model <model>` (e.g. `--llm-model gemini-3.8-flash`)
-- `--top-k` (default: `5`)
-- `--min-similarity` (defaults: `0.45` for Gemini, `0.35` for Ollama)
-- `--debug` (prints matched video chunks and cosine similarity scores)
+- `--embed-provider gemini|ollama` and `--llm-provider gemini|ollama`
+- `--llm-model gemini-3.8-flash`
+- `--top-k 5` / `--min-similarity 0.45` / `--debug`
