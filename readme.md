@@ -1,6 +1,12 @@
 # LectureLens — RAG-based AI Teaching Assistant
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-0F6B68?style=for-the-badge)](https://rag-based-ai-teaching-assistant-nji0.onrender.com/)
+[![Agensi Skill](https://img.shields.io/badge/Agent%20Skill-Agensi.io-2563EB?style=for-the-badge)](https://www.agensi.io/creators/ashvini-kumar-gautam)
+
 Ask questions about your course video lectures and get grounded answers with exact video numbers, titles, and `HH:MM:SS` timestamps.
+
+- **Live Web App:** https://rag-based-ai-teaching-assistant-nji0.onrender.com/ *(first load on Render free tier may take ~30–50s to wake up)*
+- **Published Agent Skill:** [Video Lecture Q&A with Exact Timestamps on Agensi.io](https://www.agensi.io/creators/ashvini-kumar-gautam) *(compatible with Claude Code, Cursor, Codex CLI, Gemini CLI)*
 
 Includes both a **resume-ready Web App (zero server database)** and the **CLI ingestion pipeline** supporting **free-tier Gemini API** and **local Ollama**.
 
@@ -11,6 +17,7 @@ Includes both a **resume-ready Web App (zero server database)** and the **CLI in
 All user data stays strictly on the visitor's device inside browser `localStorage`:
 - Multiple saved chat threads (exportable as Markdown)
 - Bookmarked timestamps & personal study notes (exportable as Markdown)
+- **Video / Audio Upload** (`MP4`, `WEBM`, `MOV`, `MKV`, `MP3`, `WAV`, `M4A`, `OGG`, `FLAC`) — uses local `ffmpeg` + Whisper (≤200 MB) on your PC or free-tier Gemini multimodal transcription (≤20 MB) on cloud hosts, deleting temp files immediately
 - Custom uploaded `.json` transcripts or pasted lecture notes
 - Optional Bring-Your-Own **Gemini API key** (`X-Gemini-Api-Key` header, never saved on any server)
 
